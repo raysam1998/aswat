@@ -1,23 +1,47 @@
+// Load .env FIRST — before anything else reads process.env
+require("dotenv").config();
+
 const { app, BrowserWindow, globalShortcut, ipcMain } = require("electron");
 const path = require("path");
 const fs = require("fs");
+const { fetchStarterPack, searchSounds, downloadTopResult } = require("./freesound");
 
 const isDev = !app.isPackaged;
-
-// Path to the sounds folder
 const soundsDir = path.join(__dirname, "../sounds");
+const apiKey = process.env.FREESOUND_API_KEY;
 
-// Keep a reference to the main window so we can send IPC messages to it
 let mainWindow = null;
+
+// --- Helpers ---
+
+/** Scan the sounds directory and return all audio filenames. */
+function scanSounds() {
+  try {
+    return fs
+      .readdirSync(soundsDir)
+      .filter((f) => /\.(wav|mp3|ogg)$/i.test(f))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+/** Send the current sounds list + hotkey map to the renderer. */
+function pushSoundsToRenderer() {
+  if (!mainWindow) return;
+  const sounds = scanSounds();
+  mainWindow.webContents.send("sounds-updated", sounds);
+}
+
+// --- Window ---
 
 function createWindow() {
   mainWindow = new BrowserWindow({
-    width: 900,
-    height: 670,
+    width: 1000,
+    height: 700,
+    minWidth: 600,
+    minHeight: 400,
     webPreferences: {
-      // The preload script is the secure bridge between Node.js and the browser.
-      // It runs before the renderer's page loads and can expose safe APIs
-      // via contextBridge (see preload.js for details).
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
@@ -36,37 +60,123 @@ function createWindow() {
   });
 }
 
-// --- Global Hotkeys ---
-// globalShortcut registers OS-level keyboard shortcuts.
-// Unlike browser keydown events, these fire even when the app is
-// minimized, unfocused, or behind other windows — exactly what a
-// soundboard needs.
+// --- Global Hotkeys (F1–F8) ---
+// We map F1 through F8 to the first 8 sounds in alphabetical order.
+// When a hotkey fires, we send the filename to the renderer for playback.
+
+const HOTKEYS = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8"];
+
 function registerHotkeys() {
-  globalShortcut.register("F1", () => {
-    if (!mainWindow) return;
-    // Send an IPC message to the renderer telling it to play a sound.
-    // The renderer has the Web Audio API — we can't play audio from main.
-    mainWindow.webContents.send("play-sound", "test.wav");
+  // Unregister any existing hotkeys first (in case sounds list changed)
+  globalShortcut.unregisterAll();
+
+  const sounds = scanSounds();
+
+  HOTKEYS.forEach((key, i) => {
+    if (i >= sounds.length) return; // no sound for this slot
+
+    globalShortcut.register(key, () => {
+      if (!mainWindow) return;
+      mainWindow.webContents.send("play-sound", sounds[i]);
+    });
   });
+
+  console.log(
+    `[Hotkeys] Registered ${Math.min(HOTKEYS.length, sounds.length)} hotkeys`
+  );
 }
 
 // --- IPC Handlers ---
-// ipcMain.handle() responds to ipcRenderer.invoke() calls from the renderer.
-// Think of it like a REST endpoint: renderer asks, main responds.
-ipcMain.handle("get-sounds", () => {
-  // Read the sounds directory and return all audio files
+
+// Return the list of local sound files
+ipcMain.handle("get-sounds", () => scanSounds());
+
+// Search Freesound API (called from the renderer's search bar)
+ipcMain.handle("search-freesound", async (_event, query) => {
+  if (!apiKey) return { error: "No API key configured" };
   try {
-    const files = fs.readdirSync(soundsDir);
-    return files.filter((f) => /\.(wav|mp3|ogg)$/i.test(f));
-  } catch {
-    return [];
+    return { results: await searchSounds(query, apiKey, 8) };
+  } catch (err) {
+    return { error: err.message };
+  }
+});
+
+// Download a specific Freesound result to the local library
+ipcMain.handle("download-sound", async (_event, { query, filename }) => {
+  if (!apiKey) return { error: "No API key configured" };
+  try {
+    const filePath = await downloadTopResult(query, apiKey, soundsDir, filename);
+    if (!filePath) return { error: "Download failed" };
+    // Re-register hotkeys since the sound list changed
+    registerHotkeys();
+    pushSoundsToRenderer();
+    return { success: true, filename };
+  } catch (err) {
+    return { error: err.message };
+  }
+});
+
+// Download a sound by its direct preview URL (from search results)
+ipcMain.handle("download-sound-url", async (_event, { url, filename }) => {
+  const destPath = path.join(soundsDir, filename);
+  if (fs.existsSync(destPath)) {
+    return { success: true, filename };
+  }
+  try {
+    const { downloadFile } = require("./freesound");
+    // downloadFile isn't exported — let's use downloadTopResult logic inline
+    const https = require("https");
+    await new Promise((resolve, reject) => {
+      const request = (currentUrl) => {
+        https
+          .get(currentUrl, (res) => {
+            if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+              request(res.headers.location);
+              return;
+            }
+            if (res.statusCode !== 200) {
+              reject(new Error(`HTTP ${res.statusCode}`));
+              return;
+            }
+            const fileStream = fs.createWriteStream(destPath);
+            res.pipe(fileStream);
+            fileStream.on("finish", () => { fileStream.close(); resolve(); });
+          })
+          .on("error", reject);
+      };
+      request(url);
+    });
+    registerHotkeys();
+    pushSoundsToRenderer();
+    return { success: true, filename };
+  } catch (err) {
+    return { error: err.message };
   }
 });
 
 // --- App Lifecycle ---
-app.whenReady().then(() => {
+
+app.whenReady().then(async () => {
   createWindow();
+
+  // Fetch starter pack on first launch (only downloads missing sounds)
+  if (apiKey) {
+    try {
+      await fetchStarterPack(apiKey, soundsDir);
+    } catch (err) {
+      console.error("[Startup] Starter pack fetch failed:", err.message);
+    }
+  } else {
+    console.warn("[Startup] No FREESOUND_API_KEY — skipping starter pack");
+  }
+
+  // Register hotkeys after sounds are available
   registerHotkeys();
+
+  // Push initial sounds list to renderer once it's loaded
+  mainWindow?.webContents.on("did-finish-load", () => {
+    pushSoundsToRenderer();
+  });
 });
 
 app.on("activate", () => {
@@ -77,8 +187,6 @@ app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 
-// Clean up global shortcuts when quitting — otherwise they stay
-// registered and can conflict with other apps.
 app.on("will-quit", () => {
   globalShortcut.unregisterAll();
 });
