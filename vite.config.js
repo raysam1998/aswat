@@ -10,6 +10,9 @@ export default defineConfig({
   root: path.resolve(__dirname, "src/renderer"),
   base: "./",
   plugins: [react()],
+  // publicDir tells Vite: "serve files from this folder as static assets".
+  // So src/sounds/test.wav becomes accessible at /test.wav in the browser.
+  publicDir: path.resolve(__dirname, "src/sounds"),
   server: {
     port: 5173,
   },

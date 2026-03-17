@@ -1,39 +1,84 @@
-const { app, BrowserWindow } = require("electron");
+const { app, BrowserWindow, globalShortcut, ipcMain } = require("electron");
 const path = require("path");
+const fs = require("fs");
 
-// Are we running via `vite` dev server or from a built bundle?
 const isDev = !app.isPackaged;
 
+// Path to the sounds folder
+const soundsDir = path.join(__dirname, "../sounds");
+
+// Keep a reference to the main window so we can send IPC messages to it
+let mainWindow = null;
+
 function createWindow() {
-  const win = new BrowserWindow({
+  mainWindow = new BrowserWindow({
     width: 900,
     height: 670,
     webPreferences: {
-      // preload scripts will go here later (M1+)
-      contextIsolation: true, // security: renderer can't access Node directly
-      nodeIntegration: false, // security: no require() in renderer
+      // The preload script is the secure bridge between Node.js and the browser.
+      // It runs before the renderer's page loads and can expose safe APIs
+      // via contextBridge (see preload.js for details).
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
     },
   });
 
   if (isDev) {
-    // In dev mode, load the Vite dev server (hot reload!)
-    win.loadURL("http://localhost:5173");
-    win.webContents.openDevTools(); // auto-open DevTools for debugging
+    mainWindow.loadURL("http://localhost:5173");
+    mainWindow.webContents.openDevTools();
   } else {
-    // In production, load the built HTML from disk
-    win.loadFile(path.join(__dirname, "../../dist/index.html"));
+    mainWindow.loadFile(path.join(__dirname, "../../dist/index.html"));
   }
+
+  mainWindow.on("closed", () => {
+    mainWindow = null;
+  });
 }
 
-// Electron is ready — create the window
-app.whenReady().then(createWindow);
+// --- Global Hotkeys ---
+// globalShortcut registers OS-level keyboard shortcuts.
+// Unlike browser keydown events, these fire even when the app is
+// minimized, unfocused, or behind other windows — exactly what a
+// soundboard needs.
+function registerHotkeys() {
+  globalShortcut.register("F1", () => {
+    if (!mainWindow) return;
+    // Send an IPC message to the renderer telling it to play a sound.
+    // The renderer has the Web Audio API — we can't play audio from main.
+    mainWindow.webContents.send("play-sound", "test.wav");
+  });
+}
 
-// macOS: re-create window when dock icon is clicked and no windows are open
+// --- IPC Handlers ---
+// ipcMain.handle() responds to ipcRenderer.invoke() calls from the renderer.
+// Think of it like a REST endpoint: renderer asks, main responds.
+ipcMain.handle("get-sounds", () => {
+  // Read the sounds directory and return all audio files
+  try {
+    const files = fs.readdirSync(soundsDir);
+    return files.filter((f) => /\.(wav|mp3|ogg)$/i.test(f));
+  } catch {
+    return [];
+  }
+});
+
+// --- App Lifecycle ---
+app.whenReady().then(() => {
+  createWindow();
+  registerHotkeys();
+});
+
 app.on("activate", () => {
   if (BrowserWindow.getAllWindows().length === 0) createWindow();
 });
 
-// Quit when all windows are closed (except on macOS where apps stay in dock)
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
+});
+
+// Clean up global shortcuts when quitting — otherwise they stay
+// registered and can conflict with other apps.
+app.on("will-quit", () => {
+  globalShortcut.unregisterAll();
 });
