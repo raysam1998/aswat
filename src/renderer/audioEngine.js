@@ -1,17 +1,33 @@
 // AUDIO ENGINE — device enumeration, dual-output playback, volume control.
-// See M1 notes for the core concept: play each sound TWICE
-// (default speakers + VB-Cable) using setSinkId().
+//
+// Single-play policy: only one sound plays at a time. Starting a new
+// sound stops the previous one. This prevents the chaos of overlapping
+// airhorns when you mash hotkeys.
 
 let vbCableDeviceId = null;
-let masterVolume = 1.0; // 0.0 – 1.0
+let masterVolume = 1.0;
 
-/** Set the master volume (0.0 to 1.0). Affects all future playback. */
+// Track the currently playing Audio elements so we can stop them.
+// We keep two: one for default speakers, one for VB-Cable.
+let activeAudios = [];
+
+// Callback for progress updates — App.jsx hooks into this
+let onProgressCallback = null;
+let progressRAF = null;
+
 export function setVolume(vol) {
   masterVolume = Math.max(0, Math.min(1, vol));
+  // Update volume on currently playing sounds too
+  activeAudios.forEach((a) => (a.volume = masterVolume));
 }
 
 export function getVolume() {
   return masterVolume;
+}
+
+/** Register a callback that fires with { currentTime, duration } during playback. */
+export function onProgress(callback) {
+  onProgressCallback = callback;
 }
 
 /** List all audio output devices. */
@@ -41,7 +57,18 @@ export async function findVBCableDevice() {
   return vbCableDeviceId;
 }
 
-/** Play a sound on a specific output device. */
+/** Stop all currently playing sounds. */
+export function stopSound() {
+  cancelAnimationFrame(progressRAF);
+  activeAudios.forEach((a) => {
+    a.pause();
+    a.currentTime = 0;
+  });
+  activeAudios = [];
+  if (onProgressCallback) onProgressCallback(null);
+}
+
+/** Play a sound on a specific output device. Returns the Audio element. */
 async function playOnDevice(src, deviceId) {
   const audio = new Audio(src);
   audio.volume = masterVolume;
@@ -56,11 +83,54 @@ async function playOnDevice(src, deviceId) {
   return audio;
 }
 
-/** Play on both default speakers AND VB-Cable. */
+/** Start the progress reporting loop using requestAnimationFrame. */
+function startProgressLoop() {
+  cancelAnimationFrame(progressRAF);
+
+  function tick() {
+    // Use the first (default speaker) audio element for progress
+    const primary = activeAudios[0];
+    if (primary && !primary.paused) {
+      if (onProgressCallback) {
+        onProgressCallback({
+          currentTime: primary.currentTime,
+          duration: primary.duration || 0,
+        });
+      }
+      progressRAF = requestAnimationFrame(tick);
+    } else if (primary && primary.ended) {
+      // Sound finished naturally
+      activeAudios = [];
+      if (onProgressCallback) onProgressCallback(null);
+    }
+  }
+
+  progressRAF = requestAnimationFrame(tick);
+}
+
+/** Play on both default speakers AND VB-Cable. Stops any current sound first. */
 export async function playSound(src) {
-  playOnDevice(src, null);
+  // Single-play policy: stop whatever's currently playing
+  stopSound();
+
+  // Play on default speakers (primary — used for progress tracking)
+  const primary = await playOnDevice(src, null);
+  activeAudios.push(primary);
+
+  // When the primary audio ends, clean up
+  primary.addEventListener("ended", () => {
+    activeAudios = [];
+    cancelAnimationFrame(progressRAF);
+    if (onProgressCallback) onProgressCallback(null);
+  });
+
+  // Play on VB-Cable too
   const vbId = await findVBCableDevice();
   if (vbId) {
-    playOnDevice(src, vbId);
+    const secondary = await playOnDevice(src, vbId);
+    activeAudios.push(secondary);
   }
+
+  // Start progress reporting
+  startProgressLoop();
 }

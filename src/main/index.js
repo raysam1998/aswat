@@ -159,6 +159,15 @@ ipcMain.handle("download-sound-url", async (_event, { url, filename }) => {
 app.whenReady().then(async () => {
   createWindow();
 
+  // Track whether the renderer has loaded so we know when it's safe to push
+  let rendererReady = false;
+
+  mainWindow?.webContents.on("did-finish-load", () => {
+    rendererReady = true;
+    // Push whatever sounds exist right now (might be just test.wav before starter pack)
+    pushSoundsToRenderer();
+  });
+
   // Fetch starter pack on first launch (only downloads missing sounds)
   if (apiKey) {
     try {
@@ -170,13 +179,16 @@ app.whenReady().then(async () => {
     console.warn("[Startup] No FREESOUND_API_KEY — skipping starter pack");
   }
 
-  // Register hotkeys after sounds are available
+  // Register hotkeys AFTER starter pack is done
   registerHotkeys();
 
-  // Push initial sounds list to renderer once it's loaded
-  mainWindow?.webContents.on("did-finish-load", () => {
+  // Push the full sounds list again now that starter pack is downloaded.
+  // This fixes the race condition: if the renderer loaded while we were
+  // still downloading, it only saw partial results. This second push
+  // gives it the complete list.
+  if (rendererReady) {
     pushSoundsToRenderer();
-  });
+  }
 });
 
 app.on("activate", () => {
