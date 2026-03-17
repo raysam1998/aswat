@@ -1,0 +1,10 @@
+appId: com.aswat.app
+productName: Aswat
+directories:
+  output: out        # packaged installers go here
+  buildResources: build
+files:
+  - src/main/**/*    # include the Electron main process
+  - dist/**/*        # include the Vite-built renderer
+win:
+  target: nsis       # Windows installer format

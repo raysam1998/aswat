@@ -1,0 +1,32 @@
+{
+  "name": "aswat",
+  "version": "0.1.0",
+  "description": "Local Voicemod-style soundboard app",
+  "main": "src/main/index.js",
+  "scripts": {
+    "dev": "concurrently \"vite\" \"wait-on http://localhost:5173 && node scripts/launch-electron.js\"",
+    "build": "vite build && electron-builder",
+    "start": "node scripts/launch-electron.js"
+  },
+  "keywords": [
+    "soundboard",
+    "electron",
+    "voicemod"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "autoprefixer": "^10.4.20",
+    "concurrently": "^9.1.2",
+    "electron": "^33.4.11",
+    "electron-builder": "^25.1.8",
+    "postcss": "^8.4.49",
+    "tailwindcss": "^3.4.17",
+    "vite": "^6.0.7",
+    "wait-on": "^8.0.3"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  }
+}
