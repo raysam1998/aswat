@@ -32,17 +32,20 @@ let onProgressCallback = null;
 let progressRAF = null;
 let activeAudioEl = null; // We still use an Audio element for progress tracking
 
-/** Initialize the Web Audio API graph. Call once on app start. */
-export async function initAudio() {
+/** Initialize the Web Audio API graph. Call once on app start.
+ * @param {string|null} micDeviceId - preferred mic device ID from config, or null for default
+ */
+export async function initAudio(micDeviceId) {
   if (audioCtx) return; // Already initialized
 
   audioCtx = new AudioContext();
 
   // --- Mic input ---
   try {
-    micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const constraints = { audio: micDeviceId ? { deviceId: { exact: micDeviceId } } : true };
+    micStream = await navigator.mediaDevices.getUserMedia(constraints);
     micSource = audioCtx.createMediaStreamSource(micStream);
-    console.log("[Audio] Mic acquired");
+    console.log("[Audio] Mic acquired:", micDeviceId || "default");
   } catch (err) {
     console.warn("[Audio] No mic access:", err.message);
   }
@@ -122,6 +125,14 @@ export async function getOutputDevices() {
     .map((d) => ({ deviceId: d.deviceId, label: d.label }));
 }
 
+/** List all audio INPUT devices (microphones). */
+export async function getInputDevices() {
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  return devices
+    .filter((d) => d.kind === "audioinput")
+    .map((d) => ({ deviceId: d.deviceId, label: d.label || "Default Mic" }));
+}
+
 export async function findVBCableDevice() {
   if (vbCableDeviceId) return vbCableDeviceId;
   const devices = await getOutputDevices();
@@ -135,6 +146,38 @@ export async function findVBCableDevice() {
     console.warn("[Audio] VB-Cable not found. Devices:", devices.map((d) => d.label));
   }
   return vbCableDeviceId;
+}
+
+/**
+ * Switch to a different microphone.
+ * Tears down the old mic stream and creates a new one with the chosen device.
+ * The rest of the audio graph (vbCableMix, destinations) stays intact.
+ *
+ * @param {string|null} deviceId - mic device ID, or null for system default
+ */
+export async function switchMic(deviceId) {
+  if (!audioCtx) return;
+
+  // Disconnect old mic
+  if (micSource) {
+    try { micSource.disconnect(); } catch {}
+    micSource = null;
+  }
+  if (micStream) {
+    micStream.getTracks().forEach((t) => t.stop());
+    micStream = null;
+  }
+
+  // Acquire new mic
+  try {
+    const constraints = { audio: deviceId ? { deviceId: { exact: deviceId } } : true };
+    micStream = await navigator.mediaDevices.getUserMedia(constraints);
+    micSource = audioCtx.createMediaStreamSource(micStream);
+    micSource.connect(micGain);
+    console.log("[Audio] Switched mic to:", deviceId || "default");
+  } catch (err) {
+    console.error("[Audio] Failed to switch mic:", err.message);
+  }
 }
 
 // --- Progress ---

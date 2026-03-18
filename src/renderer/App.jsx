@@ -5,6 +5,8 @@ import {
   stopSound,
   findVBCableDevice,
   getOutputDevices,
+  getInputDevices,
+  switchMic,
   setVolume,
   getVolume,
   setMicEnabled,
@@ -48,6 +50,10 @@ function App() {
   // Drag-drop over grid
   const [dragOver, setDragOver] = useState(false);
 
+  // Mic selector
+  const [inputDevices, setInputDevices] = useState([]);
+  const [selectedMic, setSelectedMic] = useState(null); // deviceId
+
   // New category input
   const [newCatName, setNewCatName] = useState("");
   const [showNewCat, setShowNewCat] = useState(false);
@@ -55,20 +61,29 @@ function App() {
   // --- Init ---
   useEffect(() => {
     async function init() {
-      await initAudio();
-      await getOutputDevices();
-      const vbId = await findVBCableDevice();
-      setVbCableFound(!!vbId);
-
+      // Load config first so we know the saved mic device
+      let savedMicId = null;
       if (window.electronAPI) {
         const state = await window.electronAPI.getState();
         setSounds(state.sounds);
         setConfig(state.config);
+        savedMicId = state.config.micDeviceId || null;
+        setSelectedMic(savedMicId);
         if (state.config.volume !== undefined) {
           setVolumeState(state.config.volume);
           setVolume(state.config.volume);
         }
       }
+
+      // Init audio graph with saved mic (or system default)
+      await initAudio(savedMicId);
+      await getOutputDevices();
+      const vbId = await findVBCableDevice();
+      setVbCableFound(!!vbId);
+
+      // Enumerate input devices (mics) for the dropdown
+      const inputs = await getInputDevices();
+      setInputDevices(inputs);
     }
     init();
 
@@ -110,6 +125,14 @@ function App() {
     setVolumeState(v);
     setVolume(v);
     window.electronAPI?.updateConfig({ volume: v });
+  };
+
+  // --- Mic device switch ---
+  const handleMicChange = async (e) => {
+    const deviceId = e.target.value || null;
+    setSelectedMic(deviceId);
+    await switchMic(deviceId);
+    window.electronAPI?.updateConfig({ micDeviceId: deviceId });
   };
 
   // --- Mic toggle ---
@@ -252,15 +275,31 @@ function App() {
             <span className="text-[9px] font-mono opacity-60 ml-1">ESC</span>
           </button>
 
-          {/* Mic toggle */}
-          <button
-            onClick={toggleMic}
-            className={`flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md transition-colors ${
-              micOn ? "bg-teal-600/30 text-teal-300" : "bg-gray-700/50 text-gray-500"
-            }`}
-          >
-            {micOn ? "🎤" : "🎤"} MIC {micOn ? "ON" : "OFF"}
-          </button>
+          {/* Mic toggle + device selector */}
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={toggleMic}
+              className={`flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-l-md transition-colors ${
+                micOn ? "bg-teal-600/30 text-teal-300" : "bg-gray-700/50 text-gray-500"
+              }`}
+            >
+              🎤 {micOn ? "ON" : "OFF"}
+            </button>
+            <select
+              value={selectedMic || ""}
+              onChange={handleMicChange}
+              className="px-2 py-1.5 text-xs bg-[#0f3460] text-gray-300 rounded-r-md
+                         border-l border-[#1a1a2e] focus:outline-none focus:ring-1 focus:ring-teal-500
+                         max-w-[140px] truncate cursor-pointer"
+            >
+              <option value="">Default Mic</option>
+              {inputDevices.map((d) => (
+                <option key={d.deviceId} value={d.deviceId}>
+                  {d.label}
+                </option>
+              ))}
+            </select>
+          </div>
 
           {/* VB-Cable status */}
           <div className="flex items-center gap-1.5 text-xs">
