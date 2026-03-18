@@ -1,22 +1,37 @@
 import { useEffect, useState, useCallback, useRef } from "react";
 import {
+  initAudio,
   playSound,
   stopSound,
   findVBCableDevice,
   getOutputDevices,
   setVolume,
   getVolume,
+  setMicEnabled,
+  getMicEnabled,
   onProgress,
 } from "./audioEngine";
-
-const HOTKEY_LABELS = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8"];
+import SoundButton from "./components/SoundButton";
+import ContextMenu from "./components/ContextMenu";
+import HotkeyModal from "./components/HotkeyModal";
 
 function App() {
+  // --- State ---
   const [sounds, setSounds] = useState([]);
+  const [config, setConfig] = useState({
+    hotkeys: {},
+    categories: {},
+    categoryList: ["Uncategorized"],
+    volume: 1.0,
+  });
   const [vbCableFound, setVbCableFound] = useState(null);
-  const [activeSound, setActiveSound] = useState(null); // filename of currently playing sound
-  const [progress, setProgress] = useState(0); // 0–1 playback progress
+  const [micOn, setMicOn] = useState(getMicEnabled());
+  const [activeSound, setActiveSound] = useState(null);
+  const [progress, setProgress] = useState(0);
   const [volume, setVolumeState] = useState(getVolume());
+  const [activeCategory, setActiveCategory] = useState("All");
+
+  // Search
   const [searchQuery, setSearchQuery] = useState("");
   const [searchResults, setSearchResults] = useState([]);
   const [searching, setSearching] = useState(false);
@@ -24,51 +39,65 @@ function App() {
   const [searchError, setSearchError] = useState(null);
   const searchTimeout = useRef(null);
 
+  // Context menu
+  const [ctxMenu, setCtxMenu] = useState(null);
+
+  // Hotkey modal
+  const [hotkeyModal, setHotkeyModal] = useState(null);
+
+  // Drag-drop over grid
+  const [dragOver, setDragOver] = useState(false);
+
+  // New category input
+  const [newCatName, setNewCatName] = useState("");
+  const [showNewCat, setShowNewCat] = useState(false);
+
   // --- Init ---
   useEffect(() => {
     async function init() {
+      await initAudio();
       await getOutputDevices();
       const vbId = await findVBCableDevice();
       setVbCableFound(!!vbId);
 
       if (window.electronAPI) {
-        const initialSounds = await window.electronAPI.getSounds();
-        setSounds(initialSounds);
+        const state = await window.electronAPI.getState();
+        setSounds(state.sounds);
+        setConfig(state.config);
+        if (state.config.volume !== undefined) {
+          setVolumeState(state.config.volume);
+          setVolume(state.config.volume);
+        }
       }
     }
     init();
 
-    // Hook into the audio engine's progress reporting.
-    // This fires ~60x/sec while a sound plays, giving us currentTime/duration.
     onProgress((data) => {
       if (data) {
         setProgress(data.duration > 0 ? data.currentTime / data.duration : 0);
       } else {
-        // null = playback ended
         setActiveSound(null);
         setProgress(0);
       }
     });
 
     if (window.electronAPI) {
-      window.electronAPI.onPlaySound((soundFile) => {
-        handlePlay(soundFile);
-      });
-
-      window.electronAPI.onSoundsUpdated((newSounds) => {
-        setSounds(newSounds);
+      window.electronAPI.onPlaySound((file) => handlePlay(file));
+      window.electronAPI.onStopAll(() => handleStop());
+      window.electronAPI.onStateUpdated((state) => {
+        setSounds(state.sounds);
+        setConfig(state.config);
       });
     }
   }, []);
 
-  // --- Play ---
+  // --- Playback ---
   const handlePlay = useCallback((filename) => {
     playSound(`./${filename}`);
     setActiveSound(filename);
     setProgress(0);
   }, []);
 
-  // --- Stop ---
   const handleStop = useCallback(() => {
     stopSound();
     setActiveSound(null);
@@ -80,6 +109,14 @@ function App() {
     const v = parseFloat(e.target.value);
     setVolumeState(v);
     setVolume(v);
+    window.electronAPI?.updateConfig({ volume: v });
+  };
+
+  // --- Mic toggle ---
+  const toggleMic = () => {
+    const next = !micOn;
+    setMicOn(next);
+    setMicEnabled(next);
   };
 
   // --- Search ---
@@ -87,169 +124,268 @@ function App() {
     const query = e.target.value;
     setSearchQuery(query);
     setSearchError(null);
-
     clearTimeout(searchTimeout.current);
-    if (!query.trim()) {
-      setSearchResults([]);
-      return;
-    }
+    if (!query.trim()) { setSearchResults([]); return; }
     searchTimeout.current = setTimeout(async () => {
       setSearching(true);
       try {
         const res = await window.electronAPI.searchFreesound(query.trim());
-        if (res.error) {
-          setSearchError(res.error);
-          setSearchResults([]);
-        } else {
-          setSearchResults(res.results || []);
-        }
-      } catch {
-        setSearchError("Search failed — are you online?");
-      }
+        if (res.error) { setSearchError(res.error); setSearchResults([]); }
+        else setSearchResults(res.results || []);
+      } catch { setSearchError("Search failed — are you online?"); }
       setSearching(false);
     }, 500);
   };
 
-  // --- Download ---
   const handleDownload = async (result) => {
-    const filename =
-      result.name
-        .toLowerCase()
-        .replace(/[^a-z0-9\s-]/g, "")
-        .replace(/\s+/g, "-")
-        .slice(0, 40) + ".mp3";
-
+    const filename = result.name
+      .toLowerCase().replace(/[^a-z0-9\s-]/g, "").replace(/\s+/g, "-").slice(0, 40) + ".mp3";
     setDownloading(result.id);
     try {
       await window.electronAPI.downloadSoundUrl(result.previewUrl, filename);
-      const updated = await window.electronAPI.getSounds();
-      setSounds(updated);
-    } catch (err) {
-      console.error("Download failed:", err);
-    }
+      const state = await window.electronAPI.getState();
+      setSounds(state.sounds);
+      setConfig(state.config);
+    } catch (err) { console.error("Download failed:", err); }
     setDownloading(null);
   };
 
+  // --- Drag & drop import ---
+  const handleFileDrop = async (e) => {
+    e.preventDefault();
+    setDragOver(false);
+    const files = Array.from(e.dataTransfer.files).filter((f) =>
+      /\.(wav|mp3|ogg)$/i.test(f.name)
+    );
+    for (const file of files) {
+      // file.path gives the absolute path on disk (Electron exposes this)
+      await window.electronAPI.importSound(file.path, file.name.toLowerCase().replace(/\s+/g, "-"));
+    }
+  };
+
+  const handleFilePickerClick = async () => {
+    const result = await window.electronAPI.openFilePicker();
+    for (const filePath of result.files) {
+      const filename = filePath.split(/[/\\]/).pop().toLowerCase().replace(/\s+/g, "-");
+      await window.electronAPI.importSound(filePath, filename);
+    }
+  };
+
+  // --- Reorder via drag ---
+  const handleReorder = (draggedFile, targetFile) => {
+    const newOrder = [...sounds];
+    const fromIdx = newOrder.indexOf(draggedFile);
+    const toIdx = newOrder.indexOf(targetFile);
+    if (fromIdx === -1 || toIdx === -1) return;
+    newOrder.splice(fromIdx, 1);
+    newOrder.splice(toIdx, 0, draggedFile);
+    setSounds(newOrder);
+    window.electronAPI.reorderSounds(newOrder);
+  };
+
+  // --- Delete ---
+  const handleDelete = async (filename) => {
+    if (!confirm(`Delete "${prettyName(filename)}"?`)) return;
+    await window.electronAPI.deleteSound(filename);
+  };
+
+  // --- Hotkey ---
+  const handleSetHotkey = async (filename, hotkey) => {
+    await window.electronAPI.setHotkey(filename, hotkey);
+    setHotkeyModal(null);
+  };
+
+  // --- Categories ---
+  const handleAddCategory = async () => {
+    if (!newCatName.trim()) return;
+    await window.electronAPI.addCategory(newCatName.trim());
+    setNewCatName("");
+    setShowNewCat(false);
+  };
+
+  const handleDeleteCategory = async (name) => {
+    if (!confirm(`Delete category "${name}"? Sounds will move to Uncategorized.`)) return;
+    await window.electronAPI.deleteCategory(name);
+    if (activeCategory === name) setActiveCategory("All");
+  };
+
+  // --- Helpers ---
   const prettyName = (filename) =>
-    filename
-      .replace(/\.(wav|mp3|ogg)$/i, "")
-      .replace(/[-_]/g, " ")
-      .replace(/\b\w/g, (c) => c.toUpperCase());
+    filename.replace(/\.(wav|mp3|ogg)$/i, "").replace(/[-_]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+
+  const getHotkeyLabel = (filename) => {
+    if (config.hotkeys[filename]) return config.hotkeys[filename];
+    const defaultKeys = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8"];
+    const idx = sounds.indexOf(filename);
+    return idx >= 0 && idx < defaultKeys.length ? defaultKeys[idx] : null;
+  };
+
+  const getSoundCategory = (filename) =>
+    config.categories[filename] || "Uncategorized";
+
+  // Filter sounds by active category
+  const filteredSounds =
+    activeCategory === "All"
+      ? sounds
+      : sounds.filter((f) => getSoundCategory(f) === activeCategory);
+
+  const allCategories = ["Uncategorized", ...(config.categoryList || []).filter((c) => c !== "Uncategorized")];
 
   return (
     <div className="flex flex-col min-h-screen bg-[#1a1a2e]">
       {/* --- Header --- */}
-      <header className="flex items-center justify-between px-6 py-4 bg-[#16213e] border-b border-[#0f3460]/50">
-        <h1 className="text-2xl font-bold text-teal-400 tracking-wide">
-          Aswat
-        </h1>
+      <header className="flex items-center justify-between px-5 py-3 bg-[#16213e] border-b border-[#0f3460]/50">
+        <h1 className="text-xl font-bold text-teal-400 tracking-wide">Aswat</h1>
 
-        <div className="flex items-center gap-4">
-          {/* Stop button — only visible when something is playing */}
-          {activeSound && (
-            <button
-              onClick={handleStop}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium
-                         bg-red-600/80 hover:bg-red-500 rounded-md transition-colors"
-            >
-              <span className="w-2.5 h-2.5 bg-white rounded-sm" />
-              Stop
-            </button>
-          )}
+        <div className="flex items-center gap-3">
+          {/* Panic / Stop button — always visible, red & obvious */}
+          <button
+            onClick={handleStop}
+            className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-md transition-colors ${
+              activeSound
+                ? "bg-red-600 hover:bg-red-500 text-white"
+                : "bg-red-900/40 text-red-400/60 cursor-default"
+            }`}
+          >
+            <span className="w-2.5 h-2.5 bg-current rounded-sm" />
+            STOP
+            <span className="text-[9px] font-mono opacity-60 ml-1">ESC</span>
+          </button>
+
+          {/* Mic toggle */}
+          <button
+            onClick={toggleMic}
+            className={`flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md transition-colors ${
+              micOn ? "bg-teal-600/30 text-teal-300" : "bg-gray-700/50 text-gray-500"
+            }`}
+          >
+            {micOn ? "🎤" : "🎤"} MIC {micOn ? "ON" : "OFF"}
+          </button>
 
           {/* VB-Cable status */}
-          <div className="flex items-center gap-2 text-xs">
-            <span
-              className={`w-2 h-2 rounded-full ${
-                vbCableFound === null
-                  ? "bg-yellow-400"
-                  : vbCableFound
-                    ? "bg-green-400"
-                    : "bg-red-400"
-              }`}
-            />
+          <div className="flex items-center gap-1.5 text-xs">
+            <span className={`w-2 h-2 rounded-full ${
+              vbCableFound === null ? "bg-yellow-400" : vbCableFound ? "bg-green-400" : "bg-red-400"
+            }`} />
             <span className="text-gray-400">
-              {vbCableFound === null
-                ? "Checking..."
-                : vbCableFound
-                  ? "VB-Cable"
-                  : "No VB-Cable"}
+              {vbCableFound === null ? "..." : vbCableFound ? "VB-Cable" : "No VB-Cable"}
             </span>
           </div>
 
           {/* Volume */}
           <div className="flex items-center gap-2">
             <span className="text-gray-400 text-xs">VOL</span>
-            <input
-              type="range"
-              min="0"
-              max="1"
-              step="0.05"
-              value={volume}
-              onChange={handleVolumeChange}
-              className="w-24 h-1 accent-teal-400"
-            />
-            <span className="text-gray-400 text-xs w-8">
-              {Math.round(volume * 100)}%
-            </span>
+            <input type="range" min="0" max="1" step="0.05" value={volume}
+              onChange={handleVolumeChange} className="w-20 h-1 accent-teal-400" />
+            <span className="text-gray-400 text-xs w-7">{Math.round(volume * 100)}%</span>
           </div>
         </div>
       </header>
 
+      {/* --- Category tabs --- */}
+      <div className="flex items-center gap-1 px-5 py-2 bg-[#16213e]/50 border-b border-[#0f3460]/30 overflow-x-auto">
+        {/* "All" tab */}
+        <button
+          onClick={() => setActiveCategory("All")}
+          className={`px-3 py-1.5 text-xs rounded-md whitespace-nowrap transition-colors ${
+            activeCategory === "All"
+              ? "bg-teal-600/30 text-teal-300"
+              : "text-gray-400 hover:text-gray-200 hover:bg-[#1a2744]"
+          }`}
+        >
+          All ({sounds.length})
+        </button>
+
+        {allCategories.map((cat) => {
+          const count = sounds.filter((f) => getSoundCategory(f) === cat).length;
+          return (
+            <button
+              key={cat}
+              onClick={() => setActiveCategory(cat)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                if (cat !== "Uncategorized") handleDeleteCategory(cat);
+              }}
+              className={`px-3 py-1.5 text-xs rounded-md whitespace-nowrap transition-colors ${
+                activeCategory === cat
+                  ? "bg-teal-600/30 text-teal-300"
+                  : "text-gray-400 hover:text-gray-200 hover:bg-[#1a2744]"
+              }`}
+            >
+              {cat} ({count})
+            </button>
+          );
+        })}
+
+        {/* Add category */}
+        {showNewCat ? (
+          <form onSubmit={(e) => { e.preventDefault(); handleAddCategory(); }} className="flex gap-1">
+            <input
+              autoFocus
+              value={newCatName}
+              onChange={(e) => setNewCatName(e.target.value)}
+              onBlur={() => { if (!newCatName.trim()) setShowNewCat(false); }}
+              placeholder="Name..."
+              className="px-2 py-1 text-xs bg-[#1a1a2e] border border-[#0f3460] rounded text-gray-200 w-24 focus:outline-none focus:border-teal-500"
+            />
+            <button type="submit" className="text-xs text-teal-400 hover:text-teal-300">Add</button>
+          </form>
+        ) : (
+          <button
+            onClick={() => setShowNewCat(true)}
+            className="px-2 py-1.5 text-xs text-gray-500 hover:text-teal-400 transition-colors"
+          >
+            + Category
+          </button>
+        )}
+      </div>
+
       {/* --- Main content --- */}
-      <main className="flex-1 p-6 overflow-y-auto">
-        {/* Sound grid */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 mb-8">
-          {sounds.map((filename, i) => {
-            const isActive = activeSound === filename;
+      <main className="flex-1 p-5 overflow-y-auto">
+        {/* Sound grid — also a drop zone for file imports */}
+        <div
+          onDragOver={(e) => {
+            // Only show drop zone for external files, not internal grid reorder
+            if (e.dataTransfer.types.includes("Files")) {
+              e.preventDefault();
+              setDragOver(true);
+            }
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={handleFileDrop}
+          className={`grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3 mb-6 p-2 rounded-xl transition-colors ${
+            dragOver ? "bg-teal-500/10 border-2 border-dashed border-teal-400/40" : "border-2 border-transparent"
+          }`}
+        >
+          {filteredSounds.map((filename) => (
+            <SoundButton
+              key={filename}
+              filename={filename}
+              hotkeyLabel={getHotkeyLabel(filename)}
+              isActive={activeSound === filename}
+              progress={activeSound === filename ? progress : 0}
+              prettyName={prettyName(filename)}
+              onPlay={() => handlePlay(filename)}
+              onStop={handleStop}
+              onContextMenu={(x, y) =>
+                setCtxMenu({ x, y, filename })
+              }
+              onDragStart={() => {}}
+              onDragOver={() => {}}
+              onDrop={(draggedFile) => handleReorder(draggedFile, filename)}
+            />
+          ))}
 
-            return (
-              <button
-                key={filename}
-                onClick={() =>
-                  isActive ? handleStop() : handlePlay(filename)
-                }
-                className={`
-                  relative flex flex-col items-center justify-center
-                  px-4 pt-6 pb-3 rounded-xl border transition-all duration-150 overflow-hidden
-                  ${
-                    isActive
-                      ? "bg-teal-500/20 border-teal-400 shadow-lg shadow-teal-500/25"
-                      : "bg-[#16213e] border-[#0f3460]/50 hover:bg-[#1a2744] hover:border-teal-500/30"
-                  }
-                `}
-              >
-                {/* Hotkey badge */}
-                {i < HOTKEY_LABELS.length && (
-                  <span className="absolute top-2 right-2 text-[10px] font-mono bg-[#0f3460] text-teal-300 px-1.5 py-0.5 rounded">
-                    {HOTKEY_LABELS[i]}
-                  </span>
-                )}
-
-                {/* Sound icon */}
-                <span className="text-2xl mb-2">
-                  {isActive ? "🔊" : "🔈"}
-                </span>
-
-                {/* Sound name */}
-                <span className="text-sm text-gray-200 text-center leading-tight mb-2">
-                  {prettyName(filename)}
-                </span>
-
-                {/* Progress bar — only shows on the active button */}
-                <div className="w-full h-1 bg-[#0f3460]/50 rounded-full overflow-hidden mt-auto">
-                  {isActive ? (
-                    <div
-                      className="h-full bg-teal-400 rounded-full transition-[width] duration-75"
-                      style={{ width: `${progress * 100}%` }}
-                    />
-                  ) : (
-                    <div className="h-full w-0" />
-                  )}
-                </div>
-              </button>
-            );
-          })}
+          {/* Add button */}
+          <button
+            onClick={handleFilePickerClick}
+            className="flex flex-col items-center justify-center px-4 py-6 rounded-xl
+                       border-2 border-dashed border-[#0f3460]/50 text-gray-500
+                       hover:border-teal-500/30 hover:text-teal-400 transition-colors"
+          >
+            <span className="text-2xl mb-1">+</span>
+            <span className="text-xs">Import File</span>
+          </button>
 
           {sounds.length === 0 && (
             <div className="col-span-full text-center text-gray-500 py-12">
@@ -258,40 +394,38 @@ function App() {
           )}
         </div>
 
-        {/* --- Search --- */}
-        <div className="border-t border-[#0f3460]/50 pt-6">
-          <h2 className="text-sm font-semibold text-gray-400 mb-3 uppercase tracking-wider">
-            Add sounds from Freesound
+        {/* Drop hint */}
+        {dragOver && (
+          <div className="text-center text-teal-400 text-sm mb-4 animate-pulse">
+            Drop audio files here to import
+          </div>
+        )}
+
+        {/* --- Freesound search --- */}
+        <div className="border-t border-[#0f3460]/50 pt-5">
+          <h2 className="text-xs font-semibold text-gray-500 mb-2 uppercase tracking-wider">
+            Search Freesound
           </h2>
           <input
             type="text"
             value={searchQuery}
             onChange={handleSearch}
-            placeholder="Search sounds (e.g. explosion, laugh track, ding)..."
-            className="w-full px-4 py-3 rounded-lg bg-[#16213e] border border-[#0f3460]/50
-                       text-gray-200 placeholder-gray-500 focus:outline-none focus:border-teal-500/50
-                       transition-colors"
+            placeholder="Search (e.g. explosion, laugh track, ding)..."
+            className="w-full px-4 py-2.5 rounded-lg bg-[#16213e] border border-[#0f3460]/50
+                       text-gray-200 placeholder-gray-500 text-sm focus:outline-none focus:border-teal-500/50"
           />
 
-          {searching && (
-            <p className="text-xs text-gray-500 mt-2">Searching...</p>
-          )}
-          {searchError && (
-            <p className="text-xs text-red-400 mt-2">{searchError}</p>
-          )}
+          {searching && <p className="text-xs text-gray-500 mt-2">Searching...</p>}
+          {searchError && <p className="text-xs text-red-400 mt-2">{searchError}</p>}
 
           {searchResults.length > 0 && (
-            <div className="mt-3 space-y-2">
+            <div className="mt-2 space-y-1.5">
               {searchResults.map((r) => (
-                <div
-                  key={r.id}
-                  className="flex items-center justify-between px-4 py-3 bg-[#16213e] rounded-lg border border-[#0f3460]/30"
-                >
+                <div key={r.id}
+                  className="flex items-center justify-between px-3 py-2 bg-[#16213e] rounded-lg border border-[#0f3460]/30">
                   <div>
                     <p className="text-sm text-gray-200">{r.name}</p>
-                    <p className="text-xs text-gray-500">
-                      {r.duration?.toFixed(1)}s
-                    </p>
+                    <p className="text-xs text-gray-500">{r.duration?.toFixed(1)}s</p>
                   </div>
                   <button
                     onClick={() => handleDownload(r)}
@@ -299,7 +433,7 @@ function App() {
                     className="px-3 py-1.5 text-xs font-medium rounded-md bg-teal-600 hover:bg-teal-500
                                disabled:bg-gray-600 disabled:cursor-wait transition-colors text-white"
                   >
-                    {downloading === r.id ? "Downloading..." : "Add"}
+                    {downloading === r.id ? "..." : "Add"}
                   </button>
                 </div>
               ))}
@@ -307,6 +441,30 @@ function App() {
           )}
         </div>
       </main>
+
+      {/* --- Context menu --- */}
+      {ctxMenu && (
+        <ContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          filename={ctxMenu.filename}
+          categories={allCategories}
+          currentCategory={getSoundCategory(ctxMenu.filename)}
+          onSetHotkey={() => setHotkeyModal(ctxMenu.filename)}
+          onSetCategory={(cat) => window.electronAPI.setCategory(ctxMenu.filename, cat)}
+          onDelete={() => handleDelete(ctxMenu.filename)}
+          onClose={() => setCtxMenu(null)}
+        />
+      )}
+
+      {/* --- Hotkey capture modal --- */}
+      {hotkeyModal && (
+        <HotkeyModal
+          soundName={prettyName(hotkeyModal)}
+          onCapture={(hotkey) => handleSetHotkey(hotkeyModal, hotkey)}
+          onClose={() => setHotkeyModal(null)}
+        />
+      )}
     </div>
   );
 }

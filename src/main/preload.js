@@ -1,29 +1,34 @@
-// PRELOAD SCRIPT — secure bridge between main process and renderer.
-// See M1 notes for why this exists (security via contextBridge).
-
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("electronAPI", {
-  // --- Playback ---
-  // Main → Renderer: "play this sound file" (triggered by global hotkey)
-  onPlaySound: (callback) => {
-    ipcRenderer.on("play-sound", (_event, soundFile) => callback(soundFile));
-  },
-
-  // --- Sound Library ---
-  // Get the list of local sound files
+  // --- State ---
+  getState: () => ipcRenderer.invoke("get-state"),
   getSounds: () => ipcRenderer.invoke("get-sounds"),
+  onStateUpdated: (cb) => ipcRenderer.on("state-updated", (_e, data) => cb(data)),
 
-  // Main → Renderer: sounds list has changed (new download, etc.)
-  onSoundsUpdated: (callback) => {
-    ipcRenderer.on("sounds-updated", (_event, sounds) => callback(sounds));
-  },
+  // --- Playback (main → renderer) ---
+  onPlaySound: (cb) => ipcRenderer.on("play-sound", (_e, file) => cb(file)),
+  onStopAll: (cb) => ipcRenderer.on("stop-all", () => cb()),
 
-  // --- Freesound API (proxied through main for security) ---
-  // Search Freesound for sounds matching a query
+  // --- Config ---
+  updateConfig: (updates) => ipcRenderer.invoke("update-config", updates),
+  setHotkey: (filename, hotkey) => ipcRenderer.invoke("set-hotkey", { filename, hotkey }),
+  reorderSounds: (order) => ipcRenderer.invoke("reorder-sounds", order),
+
+  // --- File operations ---
+  deleteSound: (filename) => ipcRenderer.invoke("delete-sound", filename),
+  importSound: (sourcePath, filename) =>
+    ipcRenderer.invoke("import-sound", { sourcePath, filename }),
+  openFilePicker: () => ipcRenderer.invoke("open-file-picker"),
+
+  // --- Categories ---
+  setCategory: (filename, category) =>
+    ipcRenderer.invoke("set-category", { filename, category }),
+  addCategory: (name) => ipcRenderer.invoke("add-category", name),
+  deleteCategory: (name) => ipcRenderer.invoke("delete-category", name),
+
+  // --- Freesound ---
   searchFreesound: (query) => ipcRenderer.invoke("search-freesound", query),
-
-  // Download a sound from Freesound by its preview URL
   downloadSoundUrl: (url, filename) =>
     ipcRenderer.invoke("download-sound-url", { url, filename }),
 });
